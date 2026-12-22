@@ -1,4 +1,4 @@
-<!--IMPORTANT: In Terminal, run " C:/Users/leoth/AppData/Local/Python/pythoncore-3.14-64/python.exe c:/Users/leoth/Mapchart-txtmaker/app.py" to start the Flask server."""-->
+<!-- Runs entirely in the browser: engine-worker.js loads app.py with Pyodide, so no Flask server is needed. -->
 
 <!DOCTYPE html>
 <html lang="en">
@@ -1184,23 +1184,73 @@
     </div>
   </div>
 
-  <div class="shift-sliders">
-    {% for region in regions %}
-    <div class="shift-row">
-      <span class="shift-state-label">{{ region | replace('_', ' ') }}</span>
-      <span class="shift-dem-label">← Dem</span>
-      <input type="range" min="-100" max="100" value="0" class="slider" id="shift-region-{{ region }}">
-      <span class="shift-rep-label">Rep →</span>
-      <span class="shift-value" id="shift-region-{{ region }}-val">0</span>
-    </div>
-    {% endfor %}
-  </div>
+  <!-- One row per list in specialRegions.py, built by the script below. -->
+  <div class="shift-sliders" id="region-sliders"></div>
 </div><!-- /#shift-regions-screen -->
 
 <!-- ════════════════════════════════════════════════════════════════════════════
      JAVASCRIPT
      ════════════════════════════════════════════════════════════════════════════ -->
 <script>
+  // ── Python engine ─────────────────────────────────────────────────────────
+  // Replaces the old Flask /api/* endpoints. app.py runs inside a Web Worker
+  // (engine-worker.js) via Pyodide. call() sends one request and resolves with
+  // its result; onStatus receives progress text while it runs.
+  const MapchartEngine = (() => {
+    let worker = null;
+    let nextId = 0;
+    const pending = new Map();
+
+    function getWorker() {
+      if (worker) return worker;
+      worker = new Worker('engine-worker.js');
+      worker.onmessage = (e) => {
+        const { id, status, result, error } = e.data;
+        const req = pending.get(id);
+        if (!req) return;
+        if (status !== undefined) { req.onStatus(status); return; }
+        pending.delete(id);
+        if (error !== undefined) req.reject(new Error(error));
+        else req.resolve(result);
+      };
+      worker.onerror = (e) => {
+        for (const req of pending.values()) req.reject(new Error(e.message || 'Python engine failed to start.'));
+        pending.clear();
+        worker = null;
+      };
+      return worker;
+    }
+
+    function call(action, payload, onStatus = () => {}, transfer = []) {
+      return new Promise((resolve, reject) => {
+        const id = nextId++;
+        pending.set(id, { resolve, reject, onStatus });
+        getWorker().postMessage({ id, action, payload }, transfer);
+      });
+    }
+
+    return { call };
+  })();
+
+  function downloadBytes(bytes, filename, type) {
+    const a    = document.createElement('a');
+    a.href     = URL.createObjectURL(new Blob([bytes], { type }));
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(a.href);
+  }
+
+  async function downloadEngineFile(name, type) {
+    try {
+      const { bytes } = await MapchartEngine.call('readFile', { name });
+      downloadBytes(bytes, name, type);
+    } catch (err) {
+      alert(err.message);
+    }
+  }
+
   // ── Element references ────────────────────────────────────────────────────
   const goBtn         = document.getElementById('go-btn');
   const downloadBtn    = document.getElementById('download-txt-btn');  // .txt download
@@ -1212,6 +1262,8 @@
   const yearInput     = document.getElementById('year-input');
   const progressArea  = document.getElementById('progress-area');
   const progressFill  = document.getElementById('progress-fill');
+  const progressLabel = document.getElementById('progress-label');
+  const progressLabelHtml = progressLabel.innerHTML;
   const stateNameEl   = document.getElementById('state-name');
   const stateNumEl    = document.getElementById('state-num');
   const stateTotalEl  = document.getElementById('state-total');
@@ -1233,7 +1285,7 @@
   // and in app.py's /api/stream.
   let otherMode      = 'none';   // currently applied mode
   let pendingMode    = 'none';   // mode selected on the reassign screen (not yet applied)
-  let currentSource  = null;     // active EventSource, if any
+  let currentRun     = 0;        // id of the latest Generate click; stale runs are ignored
   let originalData   = null;     // deep-clone of last rendered data, used by shift logic
 
   // ── Screen switching ──────────────────────────────────────────────────────
@@ -1355,6 +1407,7 @@
     downloadStateJsonBtn.style.display = 'none';
     statusIdle.style.display     = 'block';
     progressFill.style.width   = '0%';
+    progressLabel.innerHTML    = progressLabelHtml;
   }
 
   function showError(msg) {
@@ -1371,41 +1424,28 @@
       return;
     }
 
-    if (currentSource) { currentSource.close(); currentSource = null; }
     reset();
     goBtn.disabled = true;
     statusIdle.style.display = 'none';
 
-    // Check whether a cached result is available for this year + mode combo.
-    // The server caches by (year, otherMode) so changing the mode forces a
-    // fresh scrape even if the plain year was cached previously.
-    fetch(`/api/results?year=${year}&otherMode=${otherMode}&stateShifts=${encodeURIComponent(JSON.stringify(stateShifts))}&regionShifts=${encodeURIComponent(JSON.stringify(regionShifts))}&switchColors=${switchColors}`)
-      .then(r => r.json())
-      .then(data => {
-        if (data.status === 'cached') {
-          renderResult(data.data, year, true);
-          goBtn.disabled = false;
-        } else {
-          startStream(year);
-        }
-      })
-      .catch(() => startStream(year));
+    // The engine caches by (year, otherMode, shifts, switchColors), so a
+    // repeated combination renders instantly.
+    startStream(String(+year));
   });
 
   // ── CSV file upload → save as 0results.csv ───────────────────────────────
   document.getElementById('file-upload').addEventListener('change', async function () {
     const file = this.files[0];
     if (!file) return;
-    const formData = new FormData();
-    formData.append('file', file);
+    if (!file.name.toLowerCase().endsWith('.csv')) {
+      alert('Upload failed: Only CSV files are accepted');
+      this.value = '';
+      return;
+    }
     try {
-      const res = await fetch('/api/upload', { method: 'POST', body: formData });
-      const data = await res.json();
-      if (res.ok) {
-        alert(`Uploaded: ${file.name} saved as 0results.csv`);
-      } else {
-        alert(`Upload failed: ${data.error || res.statusText}`);
-      }
+      const bytes = await file.arrayBuffer();
+      await MapchartEngine.call('upload', { name: file.name, bytes }, () => {}, [bytes]);
+      alert(`Uploaded: ${file.name} saved as 0results.csv`);
     } catch (err) {
       alert(`Upload error: ${err.message}`);
     }
@@ -1420,58 +1460,43 @@
     switchColors = switchColorsToggle.checked;
   });
 
-  // ── Streaming scrape ──────────────────────────────────────────────────────
-  // Passes otherMode to the server as a query param.
-  // To add a new option, it just flows through here automatically as long as
-  // app.py's /api/stream handles the new otherMode value.
-  function startStream(year) {
+  // ── Run the engine ────────────────────────────────────────────────────────
+  // Passes otherMode, shifts and switchColors to app.py's run_scraper().
+  // To add a new option, include it here and in engine-worker.js's runner.
+  async function startStream(year) {
+    const runId = ++currentRun;
     progressArea.style.display = 'flex';
+    const onStatus = (text) => {
+      if (runId === currentRun) progressLabel.textContent = text + '…';
+    };
 
-    const source = new EventSource(`/api/stream?year=${year}&otherMode=${otherMode}&stateShifts=${encodeURIComponent(JSON.stringify(stateShifts))}&regionShifts=${encodeURIComponent(JSON.stringify(regionShifts))}&switchColors=${switchColors}`);
-    currentSource = source;
+    let messages;
+    try {
+      messages = await MapchartEngine.call('generate', {
+        year,
+        otherMode,
+        stateShifts:  JSON.stringify(stateShifts),
+        regionShifts: JSON.stringify(regionShifts),
+        switchColors,
+      }, onStatus);
+    } catch (err) {
+      messages = [{ type: 'error', message: err.message || 'An error occurred.' }];
+    }
+    if (runId !== currentRun) return;
 
-    source.onmessage = (e) => {
-      const msg = JSON.parse(e.data);
-
-      if (msg.type === 'progress') {
-        const pct = Math.round((msg.index / msg.total) * 100);
-        progressFill.style.width  = pct + '%';
-        stateNameEl.textContent   = msg.state;
-        stateNumEl.textContent    = msg.index;
-        stateTotalEl.textContent  = msg.total;
-      }
-
+    progressArea.style.display = 'none';
+    progressLabel.innerHTML    = progressLabelHtml;
+    for (const msg of messages) {
       if (msg.type === 'warning') {
         warningsArea.style.display = 'flex';
         const p = document.createElement('p');
         p.textContent = msg.message;
         warningsArea.appendChild(p);
       }
-
-      if (msg.type === 'done') {
-        source.close();
-        currentSource = null;
-        progressArea.style.display = 'none';
-        renderResult(msg.data, year, false);
-        goBtn.disabled = false;
-      }
-
-      if (msg.type === 'error') {
-        source.close();
-        currentSource = null;
-        progressArea.style.display = 'none';
-        showError(msg.message || 'An error occurred.');
-        goBtn.disabled = false;
-      }
-    };
-
-    source.onerror = () => {
-      source.close();
-      currentSource = null;
-      progressArea.style.display = 'none';
-      showError('Connection lost. Make sure the Flask server is running.');
-      goBtn.disabled = false;
-    };
+      if (msg.type === 'done')  renderResult(msg.data, year, !!msg.cached);
+      if (msg.type === 'error') showError(msg.message || 'An error occurred.');
+    }
+    goBtn.disabled = false;
   }
 
   // ── Render results ────────────────────────────────────────────────────────
@@ -1521,22 +1546,12 @@
 
   // ── Download CSV button ──────────────────────────────────────────────────
   downloadcsvBtn.addEventListener('click', () => {
-    const a    = document.createElement('a');
-    a.href     = '/api/download-csv';
-    a.download = 'newresults.csv';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+    downloadEngineFile('newresults.csv', 'text/csv');
   });
 
   // ── Download StateLevel.json button ──────────────────────────────────────
   downloadStateJsonBtn.addEventListener('click', () => {
-    const a    = document.createElement('a');
-    a.href     = '/api/download-state-json';
-    a.download = 'StateLevel.json';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+    downloadEngineFile('StateLevel.json', 'application/json');
   });
 
   // Allow Enter key in year input
@@ -1969,23 +1984,43 @@
   // ── Shift regions ────────────────────────────────────────────────────────────
   // regionShifts maps region name -> shift amount (-100 ... +100).
   // Positive = toward Republican, negative = toward Democrat.
-  // Sent to the server alongside stateShifts; server applies region shifts
+  // Sent to the engine alongside stateShifts; app.py applies region shifts
   // after state shifts, using the county lists from specialRegions.py.
-  // {{ regions | tojson }} is rendered by Flask/Jinja2 at runtime.
-  // When the file is opened directly (no server), fall back to [].
-  const _rawRegions = '{{ regions | tojson }}';
-  const regionNames = _rawRegions.startsWith('{') ? [] : JSON.parse(_rawRegions);
-  const regionShifts = Object.fromEntries(regionNames.map(r => [r, 0]));
+  // Region names are the top-level list names in specialRegions.py, sorted
+  // the same way Python's dir() returns them.
+  const regionNames  = [];
+  const regionShifts = {};
 
-  regionNames.forEach(region => {
-    const slider = document.getElementById('shift-region-' + region);
-    const val    = document.getElementById('shift-region-' + region + '-val');
-    slider.addEventListener('input', () => {
-      const v = parseInt(slider.value, 10);
-      regionShifts[region] = v;
-      val.textContent = (v > 0 ? '+' : '') + v;
-    });
-  });
+  fetch('specialRegions.py')
+    .then(r => r.ok ? r.text() : '')
+    .then(src => {
+      const names = [...src.matchAll(/^([A-Za-z]\w*)\s*=/gm)].map(m => m[1]);
+      const container = document.getElementById('region-sliders');
+      [...new Set(names)].sort().forEach(region => {
+        regionNames.push(region);
+        regionShifts[region] = 0;
+
+        const row = document.createElement('div');
+        row.className = 'shift-row';
+        row.innerHTML =
+          `<span class="shift-state-label"></span>` +
+          `<span class="shift-dem-label">← Dem</span>` +
+          `<input type="range" min="-100" max="100" value="0" class="slider" id="shift-region-${region}">` +
+          `<span class="shift-rep-label">Rep →</span>` +
+          `<span class="shift-value" id="shift-region-${region}-val">0</span>`;
+        row.querySelector('.shift-state-label').textContent = region.replaceAll('_', ' ');
+        container.appendChild(row);
+
+        const slider = row.querySelector('input');
+        const val    = row.querySelector('.shift-value');
+        slider.addEventListener('input', () => {
+          const v = parseInt(slider.value, 10);
+          regionShifts[region] = v;
+          val.textContent = (v > 0 ? '+' : '') + v;
+        });
+      });
+    })
+    .catch(() => {});
 
   // ── Master slider: States ─────────────────────────────────────────────────
   // Tracks the last master value so we can compute a delta on each move.
