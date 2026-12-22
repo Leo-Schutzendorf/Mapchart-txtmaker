@@ -1,5 +1,17 @@
 # Election Map — Setup Instructions
 
+## Hosted version (Netlify)
+
+The site works as plain static files: `engine-worker.js` loads Python in the
+browser with [Pyodide](https://pyodide.org) and runs `app.py`'s `run_scraper()`
+directly, so no Flask server is required. CSV uploads and the generated
+`newresults.csv` / `StateLevel.json` downloads stay in your browser.
+
+The first Generate takes a few seconds while the Python runtime downloads;
+later runs are fast. To try it locally, run `python -m http.server` in this
+folder and open http://localhost:8000 (opening index.html directly from disk
+won't work because browsers block workers on `file://`).
+
 ## Folder structure (what you need)
 
 ```

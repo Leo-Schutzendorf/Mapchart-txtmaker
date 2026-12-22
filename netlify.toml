@@ -1,0 +1,4 @@
+# Static site: the Python logic in app.py runs in the browser via Pyodide
+# (see engine-worker.js), so no build step or server is needed.
+[build]
+  publish = "."
